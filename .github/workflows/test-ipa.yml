@@ -1,6 +1,8 @@
 name: OBD Collector unsigned IPA
 
 on:
+  push:
+    branches: [obd-collector-ios]
   workflow_dispatch:
 
 permissions:

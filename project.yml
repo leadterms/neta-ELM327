@@ -1,0 +1,33 @@
+name: OBDCollector
+options:
+  deploymentTarget:
+    iOS: '15.0'
+  createIntermediateGroups: true
+targets:
+  OBDCollector:
+    type: application
+    platform: iOS
+    sources: [OBDCollector]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.leadterms.obdcollector
+        TARGETED_DEVICE_FAMILY: '1'
+        SWIFT_VERSION: '5.0'
+        GENERATE_INFOPLIST_FILE: 'NO'
+        SUPPORTS_MACCATALYST: 'NO'
+        SKIP_INSTALL: 'NO'
+    info:
+      path: OBDCollector/Info.plist
+      properties:
+        CFBundleDisplayName: OBD 采集
+        CFBundleShortVersionString: '1.0'
+        CFBundleVersion: '1'
+        UILaunchScreen: {}
+        NSBluetoothAlwaysUsageDescription: 用于连接你选择的蓝牙诊断适配器，仅在点击读取后采集回复。
+schemes:
+  OBDCollector:
+    build:
+      targets:
+        OBDCollector: all
+    archive:
+      config: Release
