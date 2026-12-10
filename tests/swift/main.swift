@@ -21,42 +21,84 @@ expect(CollectorProfile.match([ServiceSpec(uuid: "18F0", characteristics: [unrea
 let onlyUnacknowledged = CharacteristicSpec(uuid: "2AF1", notifies: false, indicates: false, writes: false, writesWithoutResponse: true)
 expect(CollectorProfile.match([ServiceSpec(uuid: "18F0", characteristics: [shortRX, onlyUnacknowledged])])?.acknowledgeWrite == false, "allow supported unacknowledged TX")
 
-var session = CaptureSession()
-expect(!session.allows(.supportedPIDs), "no vehicle request before adapter identification")
-expect(session.receive(Array("unsolicited>".utf8), at: 1) == nil && session.chunks.isEmpty, "ignore unsolicited data")
-expect(session.begin(.identify, acknowledgeWrite: true, at: 12) == Array("ATZ\r".utf8), "cold connection starts with the reference app's ATZ reset, not an ATI-only probe")
-expect(session.begin(.identify, acknowledgeWrite: true, at: 13) == nil, "only one probe may be in flight")
-expect(session.receive(Array("ATI\rELM".utf8), at: 20) == nil, "first fragment is not the response")
-expect(session.receive(Array("327 v2.3\r>unsolicited".utf8), at: 26) == nil && session.waiting, "prompt alone is not enough for an acknowledged write")
-expect(session.writeCompleted(success: true) == .identified, "both prompt and write acknowledgement complete ATI")
-expect(session.chunks.last?.bytes == Array("327 v2.3\r>".utf8), "preserve receipt bytes only through the command prompt")
-expect(session.allows(.supportedPIDs), "ATI identity unlocks read-only supported-PID request")
-expect(session.begin(.supportedPIDs, acknowledgeWrite: false, at: 42) == Array("0100\r".utf8), "vehicle command has the fixed service and PID")
-expect(session.receive(Array("41 00 BE".utf8), at: 47) == nil, "do not complete without the prompt")
-expect(session.receive(Array(" 1F A8 13\r>".utf8), at: 54) == .vehicleReply, "a no-response write completes at the ELM prompt")
-expect(session.chunks.count == 6, "keep separate TX/RX chunks")
-let report = session.report(services: [valid], profile: CollectorProfile.match([valid]))
-expect(report.contains("2AF0") && report.contains("54 ms RX") && report.contains("31 46"), "export properties, elapsed time, and raw hex")
-expect(!report.contains("unsolicited"), "leave unrelated notifications out of export")
+// Synthetic adapter replies only. This exercises the same state machine as the app.
+func startSession(_ session: inout CaptureSession, _ choice: ELMProtocolChoice,
+                  acknowledge: Bool = true) {
+    expect(session.begin(choice, acknowledgeWrite: acknowledge, at: 10) == wire("ATZ\r"),
+           "cold connection starts with the reference app's ATZ reset, not an ATI-only probe")
+    expect(session.begin(choice, acknowledgeWrite: acknowledge, at: 11) == nil, "no overlapping reset")
+    expect(session.receive(wire("ATZ\rELM"), at: 12) == nil, "wait for the rest of the reset banner")
+    let output = session.receive(wire("327 v2.3\r\r>"), at: 14)
+    if acknowledge {
+        expect(output == nil && session.waiting, "prompt before Bluetooth ack must not advance")
+        expect(session.writeCompleted(success: true, at: 15) == wire("ATE0\r"), "advance on banner, prompt and ack")
+    } else { expect(output == wire("ATE0\r"), "notification advances a no-response write") }
+    let protocolCommand = choice == .automatic ? "ATSP0" : "ATTP\(choice.rawValue)"
+    let expected = ["ATH1", "ATM0", "ATS0", protocolCommand, "0100"]
+    for (i, next) in expected.enumerated() {
+        if acknowledge { expect(session.writeCompleted(success: true, at: 20+i*4) == nil, "write ack is not ELM OK") }
+        expect(session.receive(wire("OK\r>"), at: 21+i*4) == wire(next + "\r"), "command order: \(next)")
+    }
+}
 
-var unknown = CaptureSession()
-_ = unknown.begin(.identify, acknowledgeWrite: false, at: 0)
-expect(unknown.receive(Array("ATI\r?\r>".utf8), at: 1) == .unsupportedAdapter, "command echo or question mark is not identification")
-expect(!unknown.allows(.supportedPIDs), "unidentified adapter cannot issue a vehicle request")
-_ = unknown.begin(.identify, acknowledgeWrite: true, at: 2)
-expect(unknown.writeCompleted(success: false) == .writeFailed, "failed BLE write aborts the probe")
-expect(!unknown.allows(.identify), "an ambiguous write needs a fresh connection")
+var session = CaptureSession()
+expect(session.receive(wire("ELM327 v2.3\r>"), at: 0) == nil && session.chunks.isEmpty, "no action or recording before the user's start")
+startSession(&session, .automatic)
+expect(session.writeCompleted(success: true, at: 44) == nil, "mask waits for a real reply")
+expect(session.receive(wire("SEARCHING...\r7E80641000008"), at: 45) == nil, "search and a partial CAN reply are not complete")
+expect(session.receive(wire("000000\r>"), at: 48) == wire("ATDPN\r"), "find the actual protocol after the read-only probe")
+expect(session.masks == [0x00080000], "parse exact positive payload with 11-bit header and single-frame length")
+_ = session.writeCompleted(success: true, at: 50)
+expect(session.receive(wire("A6\r>"), at: 51) == wire("010D\r"), "sample speed once only when advertised on a verified CAN protocol")
+_ = session.writeCompleted(success: true, at: 52)
+expect(session.receive(wire("7E8 03 41 0D 2A 00 00 00 00\r>"), at: 55) == nil && !session.waiting,
+       "a single real-value reply ends the explicit session")
+expect(session.bus == .standard500 && session.speedsKmh == [42], "use the reported bus and preserve sample value")
+let report = session.report(services: [valid], profile: CollectorProfile.match([valid]))
+expect(report.contains("2AF0") && report.contains("55 ms RX") && report.contains("ATZ") && report.contains("42 km/h"),
+       "export BLE properties, per-command results and raw data")
+
+var zero = CaptureSession()
+startSession(&zero, .extended500, acknowledge: false)
+expect(zero.receive(wire("0: 62 F1 80 41 00 12\r41 00 00 00 00 00\r>"), at: 43) == wire("ATDPN\r"), "retain unrelated UDS without calling it a bitmap")
+expect(zero.receive(wire("7\r>"), at: 46) == nil && zero.state == .zeroBitmap, "zero bitmap is not live data and triggers no further vehicle requests")
+expect(zero.bus == .extended500 && zero.speedsKmh.isEmpty && zero.masks == [0], "capture the zero bitmap exactly and keep the detected protocol separate")
+
+var unrelated = CaptureSession()
+startSession(&unrelated, .automatic, acknowledge: false)
+expect(unrelated.receive(wire("0: 62 F1 99 41 00 01\r12 41 00 00 08 00 00\rNO DATA\r>"), at: 43) == wire("ATDPN\r"), "only a complete exact positive payload counts")
+expect(unrelated.receive(wire("A0\r>"), at: 45) == nil && unrelated.state == .noStandardReply && unrelated.bus == nil, "no invented protocol or standard data")
+
+var mismatch = CaptureSession()
+startSession(&mismatch, .standard500, acknowledge: false)
+_ = mismatch.receive(wire("18 DA F1 10 06 41 00 00 08 00 00\r>"), at: 44)
+expect(mismatch.receive(wire("7\r>"), at: 46) == nil && mismatch.state == .protocolUnconfirmed && mismatch.bus == nil,
+       "fixed protocol mismatch cannot sample or unlock the passive monitor")
+
+var rejected = CaptureSession()
+_ = rejected.begin(.automatic, acknowledgeWrite: false, at: 0)
+expect(rejected.receive(wire("ATZ\r?\r>"), at: 1) == nil && rejected.state == .adapterRejected,
+       "echo and prompt do not prove reset succeeded")
+expect(rejected.failureCommand == "ATZ" && rejected.bus == nil, "report precisely which stage failed")
 
 var timedOut = CaptureSession()
-_ = timedOut.begin(.identify, acknowledgeWrite: true, at: 0)
-expect(timedOut.writeCompleted(success: true) == nil, "an ack is not an ELM response")
-expect(timedOut.abort() == .interrupted && !timedOut.waiting, "cancel or timeout clears the pending request")
-expect(timedOut.receive(Array("ELM327 v2.3\r>".utf8), at: 2400) == nil && !timedOut.allows(.identify), "late notifications cannot unlock the link")
+_ = timedOut.begin(.automatic, acknowledgeWrite: true, at: 0)
+expect(timedOut.timeoutSeconds == 6, "reset uses the reference app's six-second timeout")
+expect(timedOut.writeCompleted(success: true, at: 1) == nil, "a BLE ack does not prove ELM woke")
+timedOut.abort(.timedOut)
+expect(timedOut.state == .timedOut && timedOut.failureCommand == "ATZ" && !timedOut.canBegin, "an uncertain reset timeout cannot silently retry")
+expect(timedOut.receive(wire("ELM327 v2.3\r>"), at: 6001) == nil && timedOut.bus == nil, "late banner cannot unlock the restarted link")
+
+var failedWrite = CaptureSession()
+_ = failedWrite.begin(.automatic, acknowledgeWrite: true, at: 0)
+expect(failedWrite.writeCompleted(success: false, at: 1) == nil && failedWrite.state == .writeFailed && !failedWrite.canBegin,
+       "one rejected write ends the request without fallback or automatic retry")
 
 var large = CaptureSession()
-_ = large.begin(.identify, acknowledgeWrite: false, at: 0)
-expect(large.receive(Array(repeating: 0x41, count: 4097), at: 1) == .limitExceeded, "oversize reply is rejected")
-expect(large.chunks.count == 1 && !large.allows(.identify), "oversize reply cannot consume unbounded storage")
+_ = large.begin(.automatic, acknowledgeWrite: false, at: 0)
+expect(large.receive(Array(repeating: 0x41, count: 8193), at: 1) == nil && large.state == .limitExceeded,
+       "stop on oversize reply instead of accepting a partial transcript as a reply")
+expect(large.chunks.last?.bytes.count == 8192 && !large.canBegin, "preserve diagnostic prefix within a hard byte bound")
 // Synthetic monitoring transcript; no vehicle data or identifiers from user captures.
 func wire(_ text: String) -> [UInt8] { Array(text.utf8) }
 let passiveSetup = ["ATM0", "ATCSM1", "ATTP6", "ATCFC0", "ATH1", "ATCAF0", "ATS1", "ATD1", "ATDPN"]

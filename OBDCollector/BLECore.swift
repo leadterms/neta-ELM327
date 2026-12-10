@@ -43,23 +43,29 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var monitor: CANMonitor?
     private var disconnectAfterMonitor = false
     private var lastCountUpdate = 0
+    private var pendingStartup: ELMProtocolChoice?
+    private var linkEvents: [String] = []
 
     var canScan: Bool { phase == .idle }
     var scanning: Bool { phase == .scanning || phase == .waitingForBluetooth }
     var canChooseDevice: Bool { (phase == .idle || phase == .scanning) && manager?.state == .poweredOn }
     var canDisconnect: Bool { peripheral != nil && phase != .disconnecting }
-    var canSubscribe: Bool { phase == .ready && profile != nil }
-    var canExport: Bool { !collectingCAN && (!services.isEmpty || !capture.chunks.isEmpty || monitor != nil) }
+    private var canSubscribe: Bool { phase == .ready && profile != nil }
+    var canInitializeELM: Bool {
+        if canSubscribe { return true }
+        return phase == .listening && channel?.receive.isNotifying == true && capture.canBegin
+            && (monitor == nil || monitor?.promptConfirmed == true)
+    }
+    var canExport: Bool {
+        !collectingCAN && !capture.waiting && pendingStartup == nil
+            && phase != .connecting && phase != .discovering && phase != .subscribing
+            && (!linkEvents.isEmpty || !services.isEmpty || monitor != nil)
+    }
     var canStartCAN: Bool {
         phase == .listening && channel?.receive.isNotifying == true && channel?.writeType == .withResponse
-            && capture.allows(.supportedPIDs) && (monitor == nil || monitor?.promptConfirmed == true)
+            && capture.readyForMonitor && (monitor == nil || monitor?.promptConfirmed == true)
     }
     var canStopCAN: Bool { collectingCAN && monitor?.stopRequested == false && monitor?.phase != .stopping }
-
-    func canSend(_ probe: CaptureProbe) -> Bool {
-        probe == .identify && monitor == nil && phase == .listening
-            && channel?.receive.isNotifying == true && capture.allows(probe)
-    }
 
     func scan() {
         guard canScan else { return }
@@ -93,6 +99,9 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         lastCountUpdate = 0
         disconnectAfterMonitor = false
         epoch = ProcessInfo.processInfo.systemUptime
+        pendingStartup = nil
+        linkEvents.removeAll()
+        mark("connect_requested")
         phase = .connecting
         status = "正在连接适配器…"
         armTimeout(12) { $0.close(message: "连接超时，未重试。") }
@@ -120,7 +129,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         close(message: "已退出前台并断开。若适配器未停，请驻车后重新插拔。")
     }
 
-    func subscribe() {
+    private func subscribe() {
         guard canSubscribe, let peer = peripheral, peer.state == .connected, let profile,
               cbServices.indices.contains(profile.service),
               let chars = cbServices[profile.service].characteristics,
@@ -130,27 +139,65 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         channel = Channel(receive: receive, transmit: transmit,
                           writeType: profile.acknowledgeWrite ? .withResponse : .withoutResponse)
         phase = .subscribing
+        mark("subscribe_requested")
         status = "正在启用接收…"
         armTimeout(8) { $0.close(message: "启用接收超时，未发送请求。") }
         peer.setNotifyValue(true, for: receive)
     }
 
-    func send(_ probe: CaptureProbe) {
-        guard canSend(probe), let peer = peripheral, let channel, peer.state == .connected else { return }
-        if channel.writeType == .withoutResponse && !peer.canSendWriteWithoutResponse {
-            status = "适配器写入繁忙。未发送；稍后手动再点。"
+    func startELM(_ choice: ELMProtocolChoice) {
+        guard canInitializeELM else { return }
+        if phase == .ready {
+            pendingStartup = choice
+            subscribe()
+            if phase == .ready {
+                pendingStartup = nil
+                mark("could_not_subscribe")
+                status = "蓝牙特征不可用。没有发送命令；可导出。"
+            }
             return
         }
-        guard let bytes = capture.begin(probe, acknowledgeWrite: channel.writeType == .withResponse, at: elapsed) else { return }
-        status = "已提交 \(probe.rawValue)，等待完整回包…"
-        armTimeout(6) { core in
-            core.finish(core.capture.abort(), interrupted: "等待回包超时。可导出；需要手动重连后再读。")
+        guard let channel else { return }
+        monitor = nil
+        canFrameCount = 0
+        let ack = channel.writeType == .withResponse
+        stepELM { $0.begin(choice, acknowledgeWrite: ack, at: $1) }
+    }
+
+    private func stepELM(_ input: (inout CaptureSession, Int) -> [UInt8]?) {
+        guard phase == .listening else { return }
+        let ms = elapsed
+        let bytes = input(&capture, ms)
+        if !capture.waiting {
+            finishELM()
+            return
         }
+        guard let bytes, let command = capture.currentCommand, let seconds = capture.timeoutSeconds else { return }
+        guard let peer = peripheral, peer.state == .connected, let channel, channel.receive.isNotifying else {
+            mark("\(command) not_submitted_link_lost")
+            capture.abort(.linkLost)
+            finishELM()
+            return
+        }
+        if channel.writeType == .withoutResponse && !peer.canSendWriteWithoutResponse {
+            mark("\(command) not_submitted_transport_busy")
+            capture.abort(.writeFailed)
+            finishELM()
+            return
+        }
+        status = "\(command)：等待回包…"
+        armTimeout(TimeInterval(seconds)) { $0.failELM(.timedOut) }
+        mark("\(command) submitted \(channel.writeType == .withResponse ? "with_ack" : "without_ack")")
         peer.writeValue(Data(bytes), for: channel.transmit, type: channel.writeType)
     }
 
-    func startCAN(_ bus: CANBus) {
-        guard canStartCAN else { return }
+    private func failELM(_ reason: CaptureSession.State) {
+        guard capture.waiting else { return }
+        stepELM { state, _ in state.abort(reason); return nil }
+    }
+
+    func startCAN() {
+        guard canStartCAN, let bus = capture.bus else { return }
         monitor = CANMonitor(bus: bus)
         canFrameCount = 0
         lastCountUpdate = elapsed
@@ -228,9 +275,14 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     func report() -> String {
-        let adapter = capture.report(services: services, profile: profile)
+        let link = (["BLE phases:"] + linkEvents + ["Last app status: \(status)"]).joined(separator: "\n") + "\n"
+        let adapter = capture.report(services: services, profile: profile) + "\n" + link
         if let monitor { return monitor.report() + "\n" + adapter }
         return adapter
+    }
+
+    private func mark(_ event: String) {
+        if linkEvents.count < 48 { linkEvents.append("\(elapsed) ms \(event)") }
     }
 
     private var elapsed: Int { max(0, Int((ProcessInfo.processInfo.systemUptime - epoch) * 1000)) }
@@ -263,7 +315,9 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     private func close(message: String) {
         guard let peer = peripheral, phase != .disconnecting else { return }
-        _ = capture.abort()
+        pendingStartup = nil
+        capture.abort(.interrupted)
+        mark("close_requested")
         monitor?.abort("connection_closing_prompt_unconfirmed")
         collectingCAN = false
         canFrameCount = monitor?.frames.count ?? 0
@@ -280,7 +334,9 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
 
     private func finishConnection(_ message: String) {
-        _ = capture.abort()
+        pendingStartup = nil
+        capture.abort(.linkLost)
+        if !linkEvents.isEmpty { mark("connection_closed") }
         monitor?.abort("connection_lost_prompt_unconfirmed")
         collectingCAN = false
         canFrameCount = monitor?.frames.count ?? 0
@@ -294,17 +350,27 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         status = message
     }
 
-    private func finish(_ outcome: CaptureOutcome?, interrupted: String = "读取中断。可导出后手动重连。") {
-        guard let outcome else { return }
+    private func finishELM() {
         clearTimeout()
-        switch outcome {
-        case .identified: status = "已识别适配器。选择 CAN 协议后手动开始采集。"
-        case .unsupportedAdapter: status = "无法识别适配器版本。不会开始监听，可导出。"
-        case .vehicleReply: status = "已收到完整回复。请导出原始记录。"
-        case .interrupted: status = interrupted
-        case .writeFailed: status = "蓝牙写入未确认。没有重试，可导出后手动重连。"
-        case .limitExceeded: status = "达到采集上限，已停止；请保存已有记录。"
+        let failedAt = capture.failureCommand ?? "连接"
+        let message: String
+        switch capture.state {
+        case .idle, .running: return
+        case .sampleRead: message = "已读取标准车速样本。可另行静默监听。"
+        case .maskAvailable: message = "收到标准支持列表，但未声明车速支持。可导出记录。"
+        case .zeroBitmap: message = "收到全零支持列表：尚未读到实时数据。可导出。"
+        case .noStandardReply: message = "适配器已初始化，但没有匹配的 0100 车端回包。可导出。"
+        case .sampleNoReply: message = "已收到支持列表，但 010D 没有匹配回包。可导出。"
+        case .protocolUnconfirmed: message = "ATDPN 未确认可用的经典 CAN 协议；可导出。"
+        case .adapterRejected: message = "\(failedAt) 未得到预期回复，未继续发送。可导出。"
+        case .timedOut: message = "\(failedAt) 超时，已停止，未重试。可导出。"
+        case .writeFailed: message = "\(failedAt) 蓝牙写入未确认，未重试。可导出。"
+        case .limitExceeded: message = "\(failedAt) 回包超出记录上限，已停止。可导出。"
+        case .linkLost, .interrupted: message = "\(failedAt) 中断，未重试。可导出。"
         }
+        mark("session_result \(capture.state.rawValue)")
+        if capture.canBegin { status = message }
+        else { close(message: message) }
     }
 
     private func updateState(_ central: CBCentralManager) {
@@ -354,6 +420,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     func centralManager(_ central: CBCentralManager, didConnect peer: CBPeripheral) {
         guard central === manager, peer === peripheral, phase == .connecting else { return }
         phase = .discovering
+        mark("connected_discovering")
         status = "已连接，读取蓝牙服务…"
         armTimeout(12) { $0.close(message: "读取服务超时，保留已发现的项目。") }
         peer.discoverServices(nil)
@@ -361,6 +428,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peer: CBPeripheral, error: Error?) {
         guard central === manager, peer === peripheral else { return }
+        mark("connect_failed")
         finishConnection(phase == .disconnecting ? disconnectMessage : "连接失败。请检查适配器供电及其他诊断 App 是否已断开。")
     }
 
@@ -393,24 +461,34 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         clearTimeout()
         profile = failedDiscovery ? nil : CollectorProfile.match(services)
         phase = .ready
-        status = profile == nil ? "只记录蓝牙结构：未确认 2S 读写特征，不发送请求。" : "发现 2S 读写特征。请点「启用接收」。"
+        mark(profile == nil ? "2S_profile_not_matched" : "2S_profile_matched")
+        status = profile == nil ? "只记录蓝牙结构：未确认 2S 读写特征，不发送请求。" : "已连接 2S。请点「初始化 ELM327 并读取」。"
     }
 
     func peripheral(_ peer: CBPeripheral, didUpdateNotificationStateFor char: CBCharacteristic, error: Error?) {
         guard peer === peripheral, let channel, char === channel.receive,
               phase == .subscribing || phase == .listening else { return }
-        guard error == nil, char.isNotifying else { close(message: "接收未启用，未重试。"); return }
+        guard error == nil, char.isNotifying else {
+            mark("subscribe_failed_or_disabled")
+            close(message: "接收未启用，未重试。可导出。")
+            return
+        }
         if phase == .subscribing {
             clearTimeout()
             phase = .listening
-            status = "接收已启用。请点「读取适配器版本」。"
+            mark("notifications_ready")
+            let choice = pendingStartup
+            pendingStartup = nil
+            if let choice { startELM(choice) }
         }
     }
 
     func peripheral(_ peer: CBPeripheral, didWriteValueFor char: CBCharacteristic, error: Error?) {
         guard peer === peripheral, phase == .listening, let channel, char === channel.transmit else { return }
         if monitor?.running == true { stepCAN { $0.wrote(error == nil, at: $1) } }
-        else { finish(capture.writeCompleted(success: error == nil)) }
+        else if capture.waiting {
+            stepELM { $0.writeCompleted(success: error == nil, at: $1) }
+        }
     }
 
     func peripheral(_ peer: CBPeripheral, didUpdateValueFor char: CBCharacteristic, error: Error?) {
@@ -421,8 +499,8 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             return
         }
         guard capture.waiting else { return }
-        if error != nil { finish(capture.abort()); return }
-        if let data = char.value { finish(capture.receive(Array(data), at: elapsed)) }
+        if error != nil { failELM(.linkLost); return }
+        if let data = char.value { stepELM { $0.receive(Array(data), at: $1) } }
     }
 
     func peripheral(_ peer: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {

@@ -25,14 +25,14 @@ private struct CollectorView: View {
     @State private var document = CaptureDocument("")
     @State private var exporting = false
     @State private var exportFailed = false
-    @State private var bus = CANBus.standard500
+    @State private var choice = ELMProtocolChoice.automatic
 
     var body: some View {
         NavigationView {
             List {
                 Section("状态") {
                     Text(core.status)
-                    Text("驻车后操作。只监听 OBD 口可见的 CAN；不发车辆查询。")
+                    Text("驻车后操作。连接检查只发标准读取请求；静默监听单独启动。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 Section("1 · 连接适配器") {
@@ -55,25 +55,25 @@ private struct CollectorView: View {
                         .disabled(!core.canChooseDevice)
                     }
                 }
-                Section("2 · CAN 采集") {
-                    Button("启用接收") { core.subscribe() }
-                        .disabled(!core.canSubscribe)
-                    Button("读取适配器版本（ATI）") { core.send(.identify) }
-                        .disabled(!core.canSend(.identify))
-                    Picker("协议", selection: $bus) {
-                        ForEach(CANBus.allCases) { option in Text(option.label).tag(option) }
+                Section("2 · 初始化并读车") {
+                    Picker("车端协议", selection: $choice) {
+                        ForEach(ELMProtocolChoice.allCases) { option in Text(option.label).tag(option) }
                     }
-                    .disabled(core.collectingCAN)
-                    Button(core.collectingCAN ? "停止采集" : "开始采集") {
-                        if core.collectingCAN { core.stopCAN() } else { core.startCAN(bus) }
+                    .disabled(!core.canInitializeELM)
+                    Button("初始化 ELM327 并读取") { core.startELM(choice) }
+                        .disabled(!core.canInitializeELM)
+                    if let version = core.capture.adapterVersion { Text("适配器：\(version)") }
+                    if let bus = core.capture.bus { Text("适配器报告：\(bus.label)") }
+                    if let speed = core.capture.speedsKmh.first { Text("标准车速样本：\(speed) km/h") }
+                    if let step = core.capture.failureCommand { Text("未确认步骤：\(step)").font(.footnote) }
+                }
+                Section("3 · 静默监听") {
+                    Button(core.collectingCAN ? "停止监听" : "开始监听") {
+                        if core.collectingCAN { core.stopCAN() } else { core.startCAN() }
                     }
                     .disabled(core.collectingCAN ? !core.canStopCAN : !core.canStartCAN)
-                    Text("已记录 \(core.canFrameCount) 帧 · 每次最多 10 秒")
+                    Text("使用适配器报告的 CAN 协议。已记录 \(core.canFrameCount) 帧，到 10 秒请求停止。")
                         .font(.footnote).foregroundColor(.secondary)
-                    if !core.services.isEmpty && core.profile == nil {
-                        Text("特征不匹配时，只导出蓝牙服务列表。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
                 }
                 if !core.services.isEmpty {
                     Section("蓝牙服务与特征") {
@@ -102,13 +102,13 @@ private struct CollectorView: View {
                         }
                     }
                 }
-                Section("3 · 导出") {
+                Section("4 · 导出") {
                     Button("导出采集文件") {
                         document = CaptureDocument(core.report())
                         exporting = true
                     }
                     .disabled(!core.canExport)
-                    Text("含逐帧记录、按 ID 汇总和适配器原文；请勿公开分享车辆原始报文。")
+                    Text("失败也可导出。包含连接步骤和原始收发；若做了静默监听，也包含逐帧记录。请勿公开分享原始报文。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }
