@@ -19,11 +19,11 @@ targets:
     info:
       path: OBDCollector/Info.plist
       properties:
-        CFBundleDisplayName: OBD 采集
-        CFBundleShortVersionString: '1.0'
-        CFBundleVersion: '1'
+        CFBundleDisplayName: CAN 采集
+        CFBundleShortVersionString: '1.1'
+        CFBundleVersion: '2'
         UILaunchScreen: {}
-        NSBluetoothAlwaysUsageDescription: 用于连接你选择的蓝牙诊断适配器，仅在点击读取后采集回复。
+        NSBluetoothAlwaysUsageDescription: 连接你选择的蓝牙诊断适配器，在点击开始后记录 CAN 数据。
 schemes:
   OBDCollector:
     build:

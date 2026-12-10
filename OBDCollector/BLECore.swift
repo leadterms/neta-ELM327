@@ -26,6 +26,8 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     @Published private(set) var profile: CollectorProfile?
     @Published private(set) var capture = CaptureSession()
     @Published private var phase: Phase = .idle
+    @Published private(set) var collectingCAN = false
+    @Published private(set) var canFrameCount = 0
 
     private var manager: CBCentralManager?
     private var peripheral: CBPeripheral?
@@ -38,16 +40,25 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var timeout: DispatchWorkItem?
     private var timeoutKey = UUID()
     private var disconnectMessage = "已断开。"
+    private var monitor: CANMonitor?
+    private var disconnectAfterMonitor = false
+    private var lastCountUpdate = 0
 
     var canScan: Bool { phase == .idle }
     var scanning: Bool { phase == .scanning || phase == .waitingForBluetooth }
     var canChooseDevice: Bool { (phase == .idle || phase == .scanning) && manager?.state == .poweredOn }
     var canDisconnect: Bool { peripheral != nil && phase != .disconnecting }
     var canSubscribe: Bool { phase == .ready && profile != nil }
-    var canExport: Bool { !services.isEmpty || !capture.chunks.isEmpty }
+    var canExport: Bool { !collectingCAN && (!services.isEmpty || !capture.chunks.isEmpty || monitor != nil) }
+    var canStartCAN: Bool {
+        phase == .listening && channel?.receive.isNotifying == true && channel?.writeType == .withResponse
+            && capture.allows(.supportedPIDs) && (monitor == nil || monitor?.promptConfirmed == true)
+    }
+    var canStopCAN: Bool { collectingCAN && monitor?.stopRequested == false && monitor?.phase != .stopping }
 
     func canSend(_ probe: CaptureProbe) -> Bool {
-        phase == .listening && channel?.receive.isNotifying == true && capture.allows(probe)
+        probe == .identify && monitor == nil && phase == .listening
+            && channel?.receive.isNotifying == true && capture.allows(probe)
     }
 
     func scan() {
@@ -76,6 +87,11 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         channel = nil
         profile = nil
         capture = CaptureSession()
+        monitor = nil
+        collectingCAN = false
+        canFrameCount = 0
+        lastCountUpdate = 0
+        disconnectAfterMonitor = false
         epoch = ProcessInfo.processInfo.systemUptime
         phase = .connecting
         status = "正在连接适配器…"
@@ -83,11 +99,25 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         manager.connect(peer, options: nil)
     }
 
-    func disconnect() { close(message: "已断开，可导出本次记录。") }
+    func disconnect() {
+        if monitor?.running == true {
+            disconnectAfterMonitor = true
+            stopCAN(.disconnect)
+        } else {
+            close(message: "已断开，可导出本次记录。")
+        }
+    }
 
     func leaveForeground() {
         if scanning { stopScan(message: "已退出前台，扫描停止。") }
-        if peripheral != nil { close(message: "已退出前台，连接停止。") }
+        guard peripheral != nil else { return }
+        if monitor?.phase == .listening, let peer = peripheral, peer.state == .connected,
+           let channel, let bytes = monitor?.stop(.background, at: elapsed) {
+            // Best effort only: the link is closed immediately on backgrounding.
+            peer.writeValue(Data(bytes), for: channel.transmit, type: .withResponse)
+        }
+        monitor?.abort("left_foreground_prompt_unconfirmed")
+        close(message: "已退出前台并断开。若适配器未停，请驻车后重新插拔。")
     }
 
     func subscribe() {
@@ -113,13 +143,95 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         }
         guard let bytes = capture.begin(probe, acknowledgeWrite: channel.writeType == .withResponse, at: elapsed) else { return }
         status = "已提交 \(probe.rawValue)，等待完整回包…"
-        armTimeout(probe == .identify ? 6 : 15) { core in
+        armTimeout(6) { core in
             core.finish(core.capture.abort(), interrupted: "等待回包超时。可导出；需要手动重连后再读。")
         }
         peer.writeValue(Data(bytes), for: channel.transmit, type: channel.writeType)
     }
 
-    func report() -> String { capture.report(services: services, profile: profile) }
+    func startCAN(_ bus: CANBus) {
+        guard canStartCAN else { return }
+        monitor = CANMonitor(bus: bus)
+        canFrameCount = 0
+        lastCountUpdate = elapsed
+        disconnectAfterMonitor = false
+        stepCAN { $0.start(at: $1) }
+    }
+
+    func stopCAN(_ reason: CANStop = .manual) {
+        guard monitor?.running == true else { return }
+        stepCAN { $0.stop(reason, at: $1) }
+    }
+
+    private func stepCAN(_ input: (inout CANMonitor, Int) -> [UInt8]?) {
+        guard phase == .listening, monitor != nil else { return }
+        let hadStop = monitor!.stopRequested
+        let ms = elapsed
+        let bytes = input(&monitor!, ms)
+        guard let state = monitor else { return }
+        if collectingCAN != state.running { collectingCAN = state.running }
+        if canFrameCount != state.frames.count, ms - lastCountUpdate >= 200 || state.phase == .done {
+            lastCountUpdate = ms
+            canFrameCount = state.frames.count
+        }
+        if state.phase == .done {
+            clearTimeout()
+            let count = state.frames.count
+            let message: String
+            if state.endReason.hasPrefix("setup_rejected_") {
+                let command = state.endReason.dropFirst("setup_rejected_".count)
+                message = "适配器未确认 \(command)，未开始监听。请导出日志。"
+            } else if state.bufferFull {
+                message = "适配器报告缓冲区已满：已保留 \(count) 帧，可能丢帧。请导出。"
+            } else if !state.promptConfirmed {
+                message = "采集已中断，未确认适配器停机：保留 \(count) 帧。导出后可驻车重插适配器。"
+            } else if count == 0 {
+                message = "未收到可识别 CAN 帧。请导出日志；可能无广播或所选协议不匹配。"
+            } else {
+                message = "已结束，保留 \(count) 帧。请先导出，下一次采集会替换本次记录。"
+            }
+            if disconnectAfterMonitor || !state.promptConfirmed {
+                disconnectAfterMonitor = false
+                close(message: message)
+            } else { status = message }
+            return
+        }
+        guard let bytes else {
+            if !hadStop && state.stopRequested {
+                status = "等待蓝牙写入确认后停止…"
+                armTimeout(2) { $0.failCAN("stop_write_ack_timeout") }
+            }
+            return
+        }
+        guard let peer = peripheral, peer.state == .connected, let channel,
+              channel.receive.isNotifying, channel.writeType == .withResponse else {
+            failCAN("can_link_lost")
+            return
+        }
+        switch state.phase {
+        case .setup:
+            status = "正在确认静默监听设置…"
+            armTimeout(4) { $0.failCAN("setup_timeout") }
+        case .listening:
+            status = "正在监听 CAN · 最长 10 秒"
+            armTimeout(10) { $0.stopCAN(.duration) }
+        case .stopping:
+            status = "正在停止，等待适配器提示符…"
+            armTimeout(2) { $0.failCAN("stop_prompt_timeout") }
+        case .idle, .done: return
+        }
+        peer.writeValue(Data(bytes), for: channel.transmit, type: .withResponse)
+    }
+
+    private func failCAN(_ reason: String) {
+        stepCAN { state, _ in state.abort(reason); return nil }
+    }
+
+    func report() -> String {
+        let adapter = capture.report(services: services, profile: profile)
+        if let monitor { return monitor.report() + "\n" + adapter }
+        return adapter
+    }
 
     private var elapsed: Int { max(0, Int((ProcessInfo.processInfo.systemUptime - epoch) * 1000)) }
 
@@ -152,6 +264,9 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private func close(message: String) {
         guard let peer = peripheral, phase != .disconnecting else { return }
         _ = capture.abort()
+        monitor?.abort("connection_closing_prompt_unconfirmed")
+        collectingCAN = false
+        canFrameCount = monitor?.frames.count ?? 0
         clearTimeout()
         disconnectMessage = message
         status = "正在断开…"
@@ -166,6 +281,9 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     private func finishConnection(_ message: String) {
         _ = capture.abort()
+        monitor?.abort("connection_lost_prompt_unconfirmed")
+        collectingCAN = false
+        canFrameCount = monitor?.frames.count ?? 0
         clearTimeout()
         peripheral?.delegate = nil
         peripheral = nil
@@ -180,8 +298,8 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         guard let outcome else { return }
         clearTimeout()
         switch outcome {
-        case .identified: status = "已识别适配器。可以手动读取支持项目。"
-        case .unsupportedAdapter: status = "回包不含可识别的适配器版本。不能发车辆查询，可导出。"
+        case .identified: status = "已识别适配器。选择 CAN 协议后手动开始采集。"
+        case .unsupportedAdapter: status = "无法识别适配器版本。不会开始监听，可导出。"
         case .vehicleReply: status = "已收到完整回复。请导出原始记录。"
         case .interrupted: status = interrupted
         case .writeFailed: status = "蓝牙写入未确认。没有重试，可导出后手动重连。"
@@ -291,14 +409,20 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     func peripheral(_ peer: CBPeripheral, didWriteValueFor char: CBCharacteristic, error: Error?) {
         guard peer === peripheral, phase == .listening, let channel, char === channel.transmit else { return }
-        finish(capture.writeCompleted(success: error == nil))
+        if monitor?.running == true { stepCAN { $0.wrote(error == nil, at: $1) } }
+        else { finish(capture.writeCompleted(success: error == nil)) }
     }
 
     func peripheral(_ peer: CBPeripheral, didUpdateValueFor char: CBCharacteristic, error: Error?) {
-        guard peer === peripheral, phase == .listening, let channel, char === channel.receive, capture.waiting else { return }
+        guard peer === peripheral, phase == .listening, let channel, char === channel.receive else { return }
+        if monitor?.running == true {
+            if error != nil { failCAN("ble_receive_failed"); return }
+            if let data = char.value { stepCAN { $0.received(Array(data), at: $1) } }
+            return
+        }
+        guard capture.waiting else { return }
         if error != nil { finish(capture.abort()); return }
-        guard let bytes = char.value else { return }
-        finish(capture.receive(Array(bytes), at: elapsed))
+        if let data = char.value { finish(capture.receive(Array(data), at: elapsed)) }
     }
 
     func peripheral(_ peer: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {

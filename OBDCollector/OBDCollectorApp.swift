@@ -25,13 +25,14 @@ private struct CollectorView: View {
     @State private var document = CaptureDocument("")
     @State private var exporting = false
     @State private var exportFailed = false
+    @State private var bus = CANBus.standard500
 
     var body: some View {
         NavigationView {
             List {
                 Section("状态") {
                     Text(core.status)
-                    Text("驻车后操作。只记录你主动读取的回复。")
+                    Text("驻车后操作。只监听 OBD 口可见的 CAN；不发车辆查询。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 Section("1 · 连接适配器") {
@@ -54,13 +55,21 @@ private struct CollectorView: View {
                         .disabled(!core.canChooseDevice)
                     }
                 }
-                Section("2 · 读取") {
+                Section("2 · CAN 采集") {
                     Button("启用接收") { core.subscribe() }
                         .disabled(!core.canSubscribe)
                     Button("读取适配器版本（ATI）") { core.send(.identify) }
                         .disabled(!core.canSend(.identify))
-                    Button("读取支持项目（0100）") { core.send(.supportedPIDs) }
-                        .disabled(!core.canSend(.supportedPIDs))
+                    Picker("协议", selection: $bus) {
+                        ForEach(CANBus.allCases) { option in Text(option.label).tag(option) }
+                    }
+                    .disabled(core.collectingCAN)
+                    Button(core.collectingCAN ? "停止采集" : "开始采集") {
+                        if core.collectingCAN { core.stopCAN() } else { core.startCAN(bus) }
+                    }
+                    .disabled(core.collectingCAN ? !core.canStopCAN : !core.canStartCAN)
+                    Text("已记录 \(core.canFrameCount) 帧 · 每次最多 10 秒")
+                        .font(.footnote).foregroundColor(.secondary)
                     if !core.services.isEmpty && core.profile == nil {
                         Text("特征不匹配时，只导出蓝牙服务列表。")
                             .font(.footnote).foregroundColor(.secondary)
@@ -99,13 +108,13 @@ private struct CollectorView: View {
                         exporting = true
                     }
                     .disabled(!core.canExport)
-                    Text("包含服务清单和完整收发；分享前请查看文件。")
+                    Text("含逐帧记录、按 ID 汇总和适配器原文；请勿公开分享车辆原始报文。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }
-            .navigationTitle("OBD 采集")
+            .navigationTitle("CAN 采集")
             .fileExporter(isPresented: $exporting, document: document, contentType: .plainText,
-                          defaultFilename: "obd_capture") { result in
+                          defaultFilename: "can_capture") { result in
                 if case .failure = result { exportFailed = true }
             }
             .alert("无法导出记录", isPresented: $exportFailed) { Button("好", role: .cancel) {} }
