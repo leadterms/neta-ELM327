@@ -10,15 +10,12 @@ permissions:
 
 concurrency:
   group: obd-collector-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
-  archive:
-    runs-on: macos-latest
-    timeout-minutes: 15
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +26,17 @@ jobs:
           "$RUNNER_TEMP/capture-policy-test"
       - name: Test IPA packaging
         run: python3 -B -m unittest discover -s tests -v
+  archive:
+    needs: tests
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Generate Xcode project
         run: |
           xcodebuild -version
