@@ -64,10 +64,12 @@ struct CANRow {
 struct CANMonitor {
     enum Phase: String { case idle, setup, listening, stopping, done }
     let bus: CANBus
-    private let maxFrames: Int
+    let maxFrames: Int
     private let setup: [String]
-    private static let maxRX = 128 * 1024
-    private static let maxChunks = 2048
+    static let maxFrameLimit = 65_536
+    static let maxRawBytes = 4 * 1024 * 1024
+    static let maxRawChunks = 65_536
+    static let listeningDurationSeconds = 600
     private static let adapterMessages = ["BUFFER FULL", "STOPPED", "CAN ERROR", "RX ERROR", "DATA ERROR",
                                           "BUS ERROR", "BUS BUSY", "NO DATA", "UNABLE TO CONNECT", "?"]
     private var step = 0
@@ -92,9 +94,9 @@ struct CANMonitor {
     var stopRequested: Bool { stopReason != nil }
     var bufferFull: Bool { statuses["BUFFER FULL"] != nil }
 
-    init(bus: CANBus, maxFrames: Int = 2048) {
+    init(bus: CANBus, maxFrames: Int = Self.maxFrameLimit) {
         self.bus = bus
-        self.maxFrames = max(1, min(maxFrames, 2048))
+        self.maxFrames = max(1, min(maxFrames, Self.maxFrameLimit))
         self.setup = bus.settings
     }
 
@@ -109,7 +111,7 @@ struct CANMonitor {
         guard running, !bytes.isEmpty, !hasPrompt else { return nil }
         let end = bytes.firstIndex(of: 0x3E)
         hasPrompt = end != nil
-        let available = raw.count < Self.maxChunks ? Self.maxRX - rawRX : 0
+        let available = raw.count < Self.maxRawChunks ? Self.maxRawBytes - rawRX : 0
         let room = max(0, available)
         let saved = Array(bytes.prefix(room))
         rawRX += saved.count
@@ -131,7 +133,7 @@ struct CANMonitor {
                 }
             }
             if hasPrompt { consumeLine(at: ms) }
-            if phase == .listening && (frames.count >= maxFrames || rawRX >= Self.maxRX || raw.count >= Self.maxChunks || droppedRX > 0) {
+            if phase == .listening && (frames.count >= maxFrames || rawRX >= Self.maxRawBytes || raw.count >= Self.maxRawChunks || droppedRX > 0) {
                 stopReason = stopReason ?? .capacity
             }
         }

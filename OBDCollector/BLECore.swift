@@ -43,6 +43,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var monitor: CANMonitor?
     private var disconnectAfterMonitor = false
     private var lastCountUpdate = 0
+    private var durationArmed = false
     private var pendingStartup: ELMProtocolChoice?
     private var linkEvents: [String] = []
 
@@ -202,6 +203,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         canFrameCount = 0
         lastCountUpdate = elapsed
         disconnectAfterMonitor = false
+        durationArmed = false
         stepCAN { $0.start(at: $1) }
     }
 
@@ -222,6 +224,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             canFrameCount = state.frames.count
         }
         if state.phase == .done {
+            durationArmed = false
             clearTimeout()
             let count = state.frames.count
             let message: String
@@ -260,8 +263,11 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             status = "正在确认静默监听设置…"
             armTimeout(4) { $0.failCAN("setup_timeout") }
         case .listening:
-            status = "正在监听 CAN · 最长 10 秒"
-            armTimeout(10) { $0.stopCAN(.duration) }
+            status = "正在监听 CAN · 最多 10 分钟"
+            if !durationArmed {
+                armTimeout(Double(CANMonitor.listeningDurationSeconds)) { $0.stopCAN(.duration) }
+                durationArmed = true
+            }
         case .stopping:
             status = "正在停止，等待适配器提示符…"
             armTimeout(2) { $0.failCAN("stop_prompt_timeout") }

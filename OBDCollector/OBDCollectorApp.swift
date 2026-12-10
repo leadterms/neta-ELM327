@@ -32,8 +32,6 @@ private struct CollectorView: View {
             List {
                 Section("状态") {
                     Text(core.status)
-                    Text("驻车后操作。连接检查只发标准读取请求；静默监听单独启动。")
-                        .font(.footnote).foregroundColor(.secondary)
                 }
                 Section("1 · 连接适配器") {
                     Button(core.scanning ? "停止扫描" : "扫描") {
@@ -47,7 +45,6 @@ private struct CollectorView: View {
                         } label: {
                             HStack {
                                 Text(device.name)
-                                if device.matchesHint { Text("可能是 Vgate").font(.caption).foregroundColor(.secondary) }
                                 Spacer()
                                 if device.rssi != 127 { Text("\(device.rssi) dBm").font(.caption).foregroundColor(.secondary) }
                             }
@@ -72,7 +69,7 @@ private struct CollectorView: View {
                         if core.collectingCAN { core.stopCAN() } else { core.startCAN() }
                     }
                     .disabled(core.collectingCAN ? !core.canStopCAN : !core.canStartCAN)
-                    Text("使用适配器报告的 CAN 协议。已记录 \(core.canFrameCount) 帧，到 10 秒请求停止。")
+                    Text("已记录 \(core.canFrameCount) 帧 · 最多 10 分钟")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 if !core.services.isEmpty {
@@ -107,9 +104,7 @@ private struct CollectorView: View {
                         document = CaptureDocument(core.report())
                         exporting = true
                     }
-                    .disabled(!core.canExport)
-                    Text("失败也可导出。包含连接步骤和原始收发；若做了静默监听，也包含逐帧记录。请勿公开分享原始报文。")
-                        .font(.footnote).foregroundColor(.secondary)
+.disabled(!core.canExport)
                 }
             }
             .navigationTitle("CAN 采集")

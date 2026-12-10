@@ -148,5 +148,16 @@ startCAN(&cap)
 _ = cap.wrote(true, at: 100)
 expect(cap.received(wire("123 1 01\r123 1 02\r"), at: 110) == [0x20], "capture frame limit interrupts once")
 expect(cap.frames.count == 1, "never append beyond the configured frame limit")
+expect(CANMonitor.listeningDurationSeconds == 600, "a session can run for ten whole minutes")
+expect(CANMonitor.maxFrameLimit == 65536 && CANMonitor.maxRawBytes == 4 * 1024 * 1024
+       && CANMonitor.maxRawChunks == 65536, "limits survive the long session without unbounded growth")
+var long = CANMonitor(bus: .standard500)
+startCAN(&long)
+_ = long.wrote(true, at: 200)
+let stream = "123 8 " + ("00 11 22 33 44 55 66 77 ") + "\r"
+expect(long.received(wire(stream), at: 210) == nil && long.frames.count == 1, "long session accepts the bus stream")
+expect(long.received(wire(String(repeating: "123 8 00 11 22 33 44 55 66 77\r", count: 500)), at: 215) == nil,
+       "continue recording while the session is within its limits")
+expect(long.stop(.duration, at: 1200) == wire(" ") && long.stopRequested, "the ten-minute stop request is accepted while listening")
 
 print("Capture policy: \(checks) checks passed")
