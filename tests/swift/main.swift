@@ -24,7 +24,7 @@ expect(CollectorProfile.match([ServiceSpec(uuid: "18F0", characteristics: [short
 var session = CaptureSession()
 expect(!session.allows(.supportedPIDs), "no vehicle request before adapter identification")
 expect(session.receive(Array("unsolicited>".utf8), at: 1) == nil && session.chunks.isEmpty, "ignore unsolicited data")
-expect(session.begin(.identify, acknowledgeWrite: true, at: 12) == Array("ATI\r".utf8), "send ASCII and a carriage return")
+expect(session.begin(.identify, acknowledgeWrite: true, at: 12) == Array("ATZ\r".utf8), "cold connection starts with the reference app's ATZ reset, not an ATI-only probe")
 expect(session.begin(.identify, acknowledgeWrite: true, at: 13) == nil, "only one probe may be in flight")
 expect(session.receive(Array("ATI\rELM".utf8), at: 20) == nil, "first fragment is not the response")
 expect(session.receive(Array("327 v2.3\r>unsolicited".utf8), at: 26) == nil && session.waiting, "prompt alone is not enough for an acknowledged write")
