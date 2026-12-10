@@ -1,0 +1,53 @@
+name: OBD Collector unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: obd-collector-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test capture protocol
+        run: |
+          swiftc -swift-version 5 OBDCollector/CapturePolicy.swift tests/swift/main.swift -o "$RUNNER_TEMP/capture-policy-test"
+          "$RUNNER_TEMP/capture-policy-test"
+      - name: Test IPA packaging
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Generate Xcode project
+        run: |
+          xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate --spec project.yml
+      - name: Archive for a real iPhone
+        run: |
+          xcodebuild archive -project OBDCollector.xcodeproj -scheme OBDCollector \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/OBDCollector.xcarchive" \
+            ARCHS=arm64 DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM=
+      - name: Package app and debug symbols
+        run: |
+          python3 scripts/package_ipa.py "$RUNNER_TEMP/OBDCollector.xcarchive" dist/OBDCollector-unsigned.ipa
+          ditto -c -k --keepParent "$RUNNER_TEMP/OBDCollector.xcarchive/dSYMs" dist/dSYMs.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OBDCollector-unsigned
+          path: |
+            dist/OBDCollector-unsigned.ipa
+            dist/dSYMs.zip
+          if-no-files-found: error
+          retention-days: 7
