@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - name: Test capture protocol
         run: |
-          swiftc -swift-version 5 OBDCollector/CapturePolicy.swift tests/swift/main.swift -o "$RUNNER_TEMP/capture-policy-test"
+          swiftc -swift-version 5 OBDCollector/CapturePolicy.swift OBDCollector/CANMonitor.swift tests/swift/main.swift -o "$RUNNER_TEMP/capture-policy-test"
           "$RUNNER_TEMP/capture-policy-test"
       - name: Test IPA packaging
         run: python3 -B -m unittest discover -s tests -v
