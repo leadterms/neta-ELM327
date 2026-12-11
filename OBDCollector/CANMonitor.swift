@@ -70,6 +70,14 @@ struct CANMonitor {
     static let maxRawBytes = 4 * 1024 * 1024
     static let maxRawChunks = 65_536
     static let listeningDurationSeconds = 600
+    // The ELM327's internal UART buffer is only 256 bytes; a busy CAN bus fills it
+    // and the adapter prints BUFFER FULL, then drops back to the prompt. Re-issue
+    // ATMA (the adapter's CAN settings persist) a bounded number of times so a
+    // long capture keeps going instead of ending after the first burst.
+    static let maxResumes = 240
+    private var resumes = 0
+    private var sawBufferFull = false
+    var resumeCount: Int { resumes }
     private static let adapterMessages = ["BUFFER FULL", "STOPPED", "CAN ERROR", "RX ERROR", "DATA ERROR",
                                           "BUS ERROR", "BUS BUSY", "NO DATA", "UNABLE TO CONNECT", "?"]
     private var step = 0
@@ -179,6 +187,14 @@ struct CANMonitor {
             return issue(Array("ATMA\r".utf8), at: ms)
         }
         if hasPrompt {
+            if sawBufferFull, stopReason == nil, resumes < Self.maxResumes {
+                sawBufferFull = false
+                resumes += 1
+                endReason = "listening"
+                // The adapter's CAN settings persist after BUFFER FULL; restarting
+                // the monitor keeps the capture continuous instead of ending it.
+                return issue(Array("ATMA\r".utf8), at: ms)
+            }
             finish(bufferFull ? "adapter_buffer_full" : (stopReason?.rawValue ?? "adapter_prompt"))
         } else if phase == .listening && stopReason != nil {
             phase = .stopping
@@ -216,6 +232,7 @@ struct CANMonitor {
             else { omittedRows += 1 }
         } else if let status = Self.adapterMessages.first(where: { text == $0 || text.hasSuffix("<\($0)") }) {
             statuses[status, default: 0] += 1
+            if status == "BUFFER FULL" { sawBufferFull = true }
         } else {
             unparsedLines += 1
         }
@@ -225,6 +242,7 @@ struct CANMonitor {
         var lines = ["CAN-CAPTURE 1", "ELM protocol: \(bus.rawValue) (\(bus.label))",
                      "rx_ms: Bluetooth arrival time relative to connection; NOT a CAN timestamp",
                      "End: \(endReason); ELM prompt confirmed: \(promptConfirmed ? "yes" : "no")",
+                     "Buffer full events: \(statuses["BUFFER FULL", default: 0]); auto-resumes: \(resumes)",
                      "Frames indexed: \(frames.count); unparsed lines: \(unparsedLines); omitted rows: \(omittedRows); omitted RX bytes: \(droppedRX)"]
         for key in statuses.keys.sorted() { lines.append("Adapter: \(key) (\(statuses[key, default: 0]))") }
         lines += ["CAN frames in received order:", "sequence,rx_ms,id_bits,can_id,dlc,data"]

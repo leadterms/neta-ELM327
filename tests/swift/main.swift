@@ -151,6 +151,33 @@ expect(cap.frames.count == 1, "never append beyond the configured frame limit")
 expect(CANMonitor.listeningDurationSeconds == 600, "a session can run for ten whole minutes")
 expect(CANMonitor.maxFrameLimit == 65536 && CANMonitor.maxRawBytes == 4 * 1024 * 1024
        && CANMonitor.maxRawChunks == 65536, "limits survive the long session without unbounded growth")
+
+// The ELM327's internal 256-byte UART buffer fills under a busy CAN bus, prints
+// BUFFER FULL and drops back to the prompt. The capture must keep going: re-issue
+// ATMA (the adapter's CAN settings persist) a bounded number of times instead of
+// ending after the first burst. This is the "only data after the first wave" fix.
+var overflow = CANMonitor(bus: .standard500)
+startCAN(&overflow)
+_ = overflow.wrote(true, at: 100)
+expect(overflow.received(wire("123 1 01\r"), at: 105) == nil && overflow.frames.count == 1, "capture before the overflow")
+expect(overflow.received(wire("BUFFER FULL\r>"), at: 110) == wire("ATMA\r"), "buffer full auto-resumes monitoring instead of ending the capture")
+expect(overflow.phase == .listening && overflow.resumeCount == 1, "monitoring continues after a buffer-full resume")
+_ = overflow.wrote(true, at: 111)
+expect(overflow.received(wire("456 2 0A 0B\r"), at: 120) == nil && overflow.frames.count == 2, "frames after the resume are retained too")
+expect(overflow.stop(.manual, at: 125) == wire(" "), "a manual stop still wins after resumes")
+expect(overflow.wrote(true, at: 130) == nil, "acknowledge the stop character")
+expect(overflow.received(wire("STOPPED\r>"), at: 135) == nil && overflow.phase == .done && overflow.promptConfirmed, "stopping after a resume returns to the adapter prompt")
+expect(overflow.report().contains("auto-resumes: 1") && overflow.report().contains("BUFFER FULL"), "export records the buffer-full event and its resume")
+
+// A stop requested while a buffer-full is pending must not be resumed.
+var stopped = CANMonitor(bus: .standard500)
+startCAN(&stopped)
+_ = stopped.wrote(true, at: 200)
+_ = stopped.received(wire("123 1 01\r"), at: 205)
+expect(stopped.stop(.duration, at: 210) == wire(" "), "duration stop sends the stop character, not an ATMA resume")
+expect(stopped.wrote(true, at: 211) == nil, "acknowledge the stop character")
+expect(stopped.received(wire("BUFFER FULL\r>"), at: 215) == nil, "no ATMA resume once a stop is pending")
+expect(stopped.phase == .done && stopped.resumeCount == 0 && stopped.promptConfirmed, "a late buffer-full cannot restart a stopping monitor")
 var long = CANMonitor(bus: .standard500)
 startCAN(&long)
 _ = long.wrote(true, at: 200)
