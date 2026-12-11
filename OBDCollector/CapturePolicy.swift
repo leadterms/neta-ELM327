@@ -302,3 +302,236 @@ struct CaptureSession {
         return lines.joined(separator: "\n") + "\n"
     }
 }
+
+/// A well-known UDS (ISO 14229) data identifier. `id` is the 16-bit DID; the
+/// request is UDS service 0x22 (ReadDataByIdentifier) + the two DID bytes.
+struct UdsDid: Hashable {
+    let id: UInt16
+    let label: String
+    var hex: String { String(format: "%04X", id) }
+    var request: String { "22" + hex }
+}
+
+extension UdsDid {
+    /// A small generic probe set. 0xF190 (VSS) is the most widely present UDS DID;
+    /// the EV candidates are probed and reported as NRCs when unsupported so the
+    /// export shows exactly which identifiers this vehicle does and does not answer.
+    /// The full, vehicle-correct set comes from the reference app's profile.
+    static let evProbe: [UdsDid] = [
+        UdsDid(id: 0xF190, label: "VSS vehicle speed"),
+        UdsDid(id: 0x1E4B, label: "EV battery SOC (candidate)"),
+        UdsDid(id: 0x1E88, label: "instant power (candidate)"),
+        UdsDid(id: 0xF18C, label: "VSS alt (candidate)"),
+    ]
+}
+
+enum UdsDidOutcome: Equatable {
+    case value([UInt8])
+    case nrc(UInt8)
+    case noData
+}
+
+/// Single-flight, read-only UDS DID reader driven over the same ELM channel.
+/// It enables CAN flow control (ATCFC1; the ELM327 auto-sends ISO-TP flow
+/// control in mode 0 and reassembles multi-frame responses), then reads one DID
+/// per prompt. Received bytes can never become a command: every send is a fixed
+/// literal (ATCFC1 or a 22 <DID> request).
+struct UdsDidReader {
+    enum Phase: String { case idle, setup, reading, done }
+    let bus: CANBus
+    let dids: [UdsDid]
+    private(set) var phase: Phase = .idle
+    private(set) var outcomes: [(did: UdsDid, outcome: UdsDidOutcome)] = []
+    private(set) var chunks: [CaptureChunk] = []
+    private(set) var promptConfirmed = false
+    private(set) var endReason = "not_started"
+
+    private var currentDidIndex = 0
+    private var pendingWrite = false
+    private var hasPrompt = false
+    private var response: [UInt8] = []
+    private var stopRequested = false
+    private var lastCommand = ""
+
+    var running: Bool { phase == .setup || phase == .reading }
+    var stopRequestedFlag: Bool { stopRequested }
+    var values: [UdsDid: [UInt8]] {
+        outcomes.compactMap { pair in
+            if case .value(let bytes) = pair.outcome { return (pair.did, bytes) }
+            return nil
+        }
+    }
+
+    init(bus: CANBus, dids: [UdsDid]) {
+        self.bus = bus
+        self.dids = dids
+    }
+
+    mutating func start(at ms: Int) -> [UInt8]? {
+        guard phase == .idle, !dids.isEmpty else { return nil }
+        phase = .setup
+        endReason = "enabling_flow_control"
+        return issue(Array("ATCFC1\r".utf8), at: ms)
+    }
+
+    mutating func received(_ bytes: [UInt8], at ms: Int) -> [UInt8]? {
+        guard running, !bytes.isEmpty, !hasPrompt else { return nil }
+        record(.receive, bytes, at: ms)
+        if let end = bytes.firstIndex(of: 0x3E) {
+            hasPrompt = true
+            response.append(contentsOf: bytes[..<end])
+            return progress(at: ms)
+        }
+        response.append(contentsOf: bytes)
+        return nil
+    }
+
+    mutating func wrote(_ ok: Bool, at ms: Int) -> [UInt8]? {
+        guard running, pendingWrite else { return nil }
+        pendingWrite = false
+        guard ok else { abort("ble_write_failed"); return nil }
+        return progress(at: ms)
+    }
+
+    mutating func stop(at ms: Int) -> [UInt8]? {
+        stopRequested = true
+        return progress(at: ms)
+    }
+
+    mutating func abort(_ reason: String) {
+        guard running else { return }
+        phase = .done
+        pendingWrite = false
+        endReason = reason
+    }
+
+    private mutating func progress(at ms: Int) -> [UInt8]? {
+        guard !pendingWrite, hasPrompt else { return nil }
+        hasPrompt = false
+        let lines = Self.lines(from: response, excluding: lastCommand)
+        switch phase {
+        case .setup:
+            response.removeAll(keepingCapacity: true)
+            guard lines.isEmpty || lines == ["OK"] else { finish("flow_control_rejected"); return nil }
+            phase = .reading
+            endReason = "reading"
+            guard currentDidIndex < dids.count else { finish("no_dids"); return nil }
+            return issue(Array((dids[currentDidIndex].request + "\r").utf8), at: ms)
+        case .reading:
+            guard currentDidIndex < dids.count else { finish("all_dids_read"); return nil }
+            let did = dids[currentDidIndex]
+            outcomes.append((did, Self.classify(lines: lines, did: did)))
+            response.removeAll(keepingCapacity: true)
+            currentDidIndex += 1
+            if stopRequested { finish("stopped"); return nil }
+            if currentDidIndex < dids.count {
+                return issue(Array((dids[currentDidIndex].request + "\r").utf8), at: ms)
+            }
+            finish("all_dids_read")
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private mutating func finish(_ reason: String) {
+        phase = .done
+        promptConfirmed = true
+        endReason = reason
+    }
+
+    private mutating func issue(_ bytes: [UInt8], at ms: Int) -> [UInt8] {
+        pendingWrite = true
+        hasPrompt = false
+        lastCommand = String(decoding: bytes, as: UTF8).filter { !$0.isWhitespace }
+        record(.transmit, bytes, at: ms)
+        return bytes
+    }
+
+    private mutating func record(_ direction: CaptureChunk.Direction, _ bytes: [UInt8], at ms: Int) {
+        chunks.append(CaptureChunk(id: chunks.count, milliseconds: ms, direction: direction, bytes: bytes))
+    }
+
+    static func lines(from bytes: [UInt8], excluding command: String = "") -> [String] {
+        String(decoding: bytes, as: UTF8.self)
+            .uppercased()
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { line in
+                !line.isEmpty && line != ">" && line.filter { !$0.isWhitespace } != command.filter { !$0.isWhitespace }
+            }
+    }
+
+    /// Strip an optional 11-bit CAN id header and the ISO-TP length byte; return
+    /// the payload bytes. An even-length line is a plain payload; an odd-length
+    /// line is `<3-hex id><payload...>` for the 11-bit bus this capture targets.
+    static func payloadBytes(of line: String) -> [UInt8]? {
+        let text = line.filter { !$0.isWhitespace }
+        let raw = Array(text.utf8)
+        guard !raw.isEmpty, raw.count >= 2,
+              raw.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) }) else { return nil }
+        func nibble(_ c: UInt8) -> UInt8? {
+            (48...57).contains(c) ? c - 48 : ((65...70).contains(c) ? c - 55 : nil)
+        }
+        func pairs(_ s: ArraySlice<UInt8>) -> [UInt8]? {
+            guard s.count % 2 == 0 else { return nil }
+            var out = [UInt8](); out.reserveCapacity(s.count / 2)
+            var i = s.startIndex
+            while i < s.endIndex {
+                guard let hi = nibble(s[i]), let lo = nibble(s[i + 1]) else { return nil }
+                out.append((hi << 4) | lo)
+                i += 2
+            }
+            return out
+        }
+        if raw.count % 2 == 0 { return pairs(raw[...]) }
+        guard raw.count >= 5, let full = pairs(raw[3...]) else { return nil }
+        return Array(full.dropFirst())
+    }
+
+    static func classify(lines: [String], did: UdsDid) -> UdsDidOutcome {
+        let hi = UInt8(did.id >> 8), lo = UInt8(did.id & 0xFF)
+        for line in lines {
+            guard let data = payloadBytes(of: line), !data.isEmpty else { continue }
+            if data.count >= 3, data[0] == 0x62, data[1] == hi, data[2] == lo {
+                return .value(Array(data.dropFirst(3)))
+            }
+            if data.count >= 3, data[0] == 0x7F, data[1] == 0x22 {
+                return .nrc(data[2])
+            }
+        }
+        return .noData
+    }
+
+    static func nrcText(_ code: UInt8) -> String {
+        switch code {
+        case 0x12: return "requestOutOfRange"
+        case 0x13: return "subFunctionNotSupported"
+        case 0x31: return "incorrectMessageDataNotAllowed"
+        case 0x7F: return "generalReject"
+        case 0x11: return "serviceNotSupportedInActiveSession"
+        default: return String(format: "0x%02X", code)
+        }
+    }
+
+    func report() -> String {
+        var lines = ["UDS-READ 3", "Bus: \(bus.rawValue) (\(bus.label))",
+                     "Flow control: ATCFC1 (auto, ISO 15765-4)",
+                     "End: \(endReason); prompt confirmed: \(promptConfirmed ? "yes" : "no")"]
+        lines.append("DID results:")
+        for pair in outcomes {
+            switch pair.outcome {
+            case .value(let bytes):
+                let hex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+                lines.append(String(format: "%@ %@ -> %02X %s", pair.did.hex, pair.did.label, 0x62, hex))
+            case .nrc(let code):
+                lines.append(String(format: "%@ %@ -> NRC %@ (0x%02X)", pair.did.hex, pair.did.label, Self.nrcText(code), code))
+            case .noData:
+                lines.append("\(pair.did.hex) \(pair.did.label) -> no data")
+            }
+        }
+        lines.append("Raw UDS TX/RX:")
+        lines.append(contentsOf: chunks.map(\.line))
+        return lines.joined(separator: "\n") + "\n"
+    }
+}

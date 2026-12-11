@@ -64,6 +64,22 @@ private struct CollectorView: View {
                     if let speed = core.capture.speedsKmh.first { Text("标准车速样本：\(speed) km/h") }
                     if let step = core.capture.failureCommand { Text("未确认步骤：\(step)").font(.footnote) }
                 }
+                if core.canDisconnect {
+                    Section("读取 UDS 数据项") {
+                        Button(core.canStopUDS ? "停止 UDS 读取" : "读取 UDS 数据项") {
+                            if core.canStopUDS { core.stopUDS() } else { core.startUDS() }
+                        }
+                        .disabled(!core.canStartUDS && !core.canStopUDS)
+                        if !core.udsValues.isEmpty {
+                            ForEach(core.udsValues, id: \.self) { line in
+                                Text(line).font(.caption).textSelection(.enabled)
+                            }
+                        } else {
+                            Text("初始化完成后点按：开启 CAN 流控，逐项读取 0x22 数据标识符。")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
+                    }
+                }
                 Section("3 · 静默监听") {
                     Button(core.collectingCAN ? "停止监听" : "开始监听") {
                         if core.collectingCAN { core.stopCAN() } else { core.startCAN() }

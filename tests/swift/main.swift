@@ -187,4 +187,26 @@ expect(long.received(wire(String(repeating: "123 8 00 11 22 33 44 55 66 77\r", c
        "continue recording while the session is within its limits")
 expect(long.stop(.duration, at: 1200) == wire(" ") && long.stopRequested, "the ten-minute stop request is accepted while listening")
 
+// UDS DID reader: enables CAN flow control, then reads one DID per prompt,
+// classifying each reply as value / negative response / no data.
+var uds = UdsDidReader(bus: .standard500, dids: UdsDid.evProbe)
+expect(uds.received(wire("OK\r>"), at: 0) == nil && uds.outcomes.isEmpty, "UDS reader captures nothing before start")
+expect(uds.start(at: 1) == wire("ATCFC1\r"), "UDS read enables CAN flow control before any DID")
+expect(uds.wrote(true, at: 2) == nil, "wait for the flow-control reply")
+expect(uds.received(wire("ATCFC1\rOK\r>"), at: 3) == wire("22F190\r"), "flow control confirmed then read the first DID")
+expect(uds.wrote(true, at: 4) == nil, "acknowledge the first DID request")
+expect(uds.received(wire("7E8 04 62 F1 90 00 26\r>"), at: 5) == wire("221E4B\r"), "parse a value DID and advance to the next")
+expect(uds.wrote(true, at: 6) == nil, "acknowledge the second DID request")
+expect(uds.received(wire("7E8 04 7F 22 13\r>"), at: 7) == wire("221E88\r"), "record a negative response and keep reading")
+expect(uds.wrote(true, at: 8) == nil, "acknowledge the third DID request")
+expect(uds.received(wire("NO DATA\r>"), at: 9) == wire("22F18C\r"), "no data is recorded and reading continues")
+expect(uds.wrote(true, at: 10) == nil, "acknowledge the fourth DID request")
+expect(uds.received(wire("7E8 04 62 F1 8C 41 19 00 00\r>"), at: 11) == nil && uds.phase == .done && uds.promptConfirmed, "the last DID ends the read")
+expect(uds.outcomes[0].outcome == .value([0x00, 0x26]), "preserve a 0xF190 value")
+expect(uds.outcomes[1].outcome == .nrc(0x13), "preserve the 0x13 negative response")
+expect(uds.outcomes[2].outcome == .noData, "mark the DID that returned no data")
+expect(uds.outcomes[3].outcome == .value([0x41, 0x19, 0x00, 0x00]), "preserve a multi-byte 0xF18C value")
+let udsReport = uds.report()
+expect(udsReport.contains("NRC subFunctionNotSupported (0x13)") && udsReport.contains("no data") && udsReport.contains("ATCFC1"), "export DID results, NRCs and the raw exchange")
+
 print("Capture policy: \(checks) checks passed")

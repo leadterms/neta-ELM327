@@ -46,6 +46,8 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var durationArmed = false
     private var pendingStartup: ELMProtocolChoice?
     private var linkEvents: [String] = []
+    private var udsReader: UdsDidReader?
+    @Published private(set) var udsValues: [String] = []
 
     var canScan: Bool { phase == .idle }
     var scanning: Bool { phase == .scanning || phase == .waitingForBluetooth }
@@ -55,18 +57,23 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     var canInitializeELM: Bool {
         if canSubscribe { return true }
         return phase == .listening && channel?.receive.isNotifying == true && capture.canBegin
-            && (monitor == nil || monitor?.promptConfirmed == true)
+            && (monitor == nil || monitor?.promptConfirmed == true) && udsReader == nil
     }
     var canExport: Bool {
-        !collectingCAN && !capture.waiting && pendingStartup == nil
+        !collectingCAN && !capture.waiting && pendingStartup == nil && !(udsReader?.running ?? false)
             && phase != .connecting && phase != .discovering && phase != .subscribing
-            && (!linkEvents.isEmpty || !services.isEmpty || monitor != nil)
+            && (!linkEvents.isEmpty || !services.isEmpty || monitor != nil || udsReader != nil)
     }
     var canStartCAN: Bool {
         phase == .listening && channel?.receive.isNotifying == true && channel?.writeType == .withResponse
-            && capture.readyForMonitor && (monitor == nil || monitor?.promptConfirmed == true)
+            && capture.readyForMonitor && (monitor == nil || monitor?.promptConfirmed == true) && udsReader == nil
     }
     var canStopCAN: Bool { collectingCAN && monitor?.stopRequested == false && monitor?.phase != .stopping }
+    var canStartUDS: Bool {
+        phase == .listening && channel?.receive.isNotifying == true
+            && capture.readyForMonitor && monitor == nil && udsReader == nil
+    }
+    var canStopUDS: Bool { udsReader?.running == true }
 
     func scan() {
         guard canScan else { return }
@@ -95,6 +102,8 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         profile = nil
         capture = CaptureSession()
         monitor = nil
+        udsReader = nil
+        udsValues = []
         collectingCAN = false
         canFrameCount = 0
         lastCountUpdate = 0
@@ -127,6 +136,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             peer.writeValue(Data(bytes), for: channel.transmit, type: .withResponse)
         }
         monitor?.abort("left_foreground_prompt_unconfirmed")
+        udsReader?.abort("left_foreground_prompt_unconfirmed")
         close(message: "已退出前台并断开。若适配器未停，请驻车后重新插拔。")
     }
 
@@ -280,11 +290,77 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         stepCAN { state, _ in state.abort(reason); return nil }
     }
 
+    func startUDS() {
+        guard canStartUDS, let bus = capture.bus else { return }
+        udsReader = UdsDidReader(bus: bus, dids: UdsDid.evProbe)
+        udsValues = []
+        status = "正在读取 UDS 数据项…"
+        stepUDS { $0.start(at: $1) }
+    }
+
+    func stopUDS() {
+        guard udsReader?.running == true else { return }
+        stepUDS { $0.stop(at: $1) }
+    }
+
+    private func stepUDS(_ input: (inout UdsDidReader, Int) -> [UInt8]?) {
+        guard phase == .listening, udsReader != nil else { return }
+        let ms = elapsed
+        let bytes = input(&udsReader!, ms)
+        if udsReader?.phase == .done {
+            udsValues = Self.summarize(udsReader!)
+            clearTimeout()
+            status = udsValues.isEmpty
+                ? "UDS 读取结束：没有可用的数据项。请导出记录。"
+                : "UDS 读取结束：\(udsValues.count) 项结果。请导出记录。"
+            return
+        }
+        guard let bytes else {
+            if let reader = udsReader, reader.stopRequestedFlag {
+                armTimeout(2) { $0.failUDS("uds_stop_ack_timeout") }
+            }
+            return
+        }
+        guard let peer = peripheral, peer.state == .connected, let channel,
+              channel.receive.isNotifying, channel.writeType == .withResponse else {
+            failUDS("uds_link_lost")
+            return
+        }
+        switch udsReader!.phase {
+        case .setup, .reading:
+            status = "正在读取 UDS 数据项…"
+            armTimeout(6) { $0.failUDS("uds_read_timeout") }
+        case .idle, .done:
+            return
+        }
+        peer.writeValue(Data(bytes), for: channel.transmit, type: .withResponse)
+    }
+
+    private func failUDS(_ reason: String) {
+        stepUDS { state, _ in state.abort(reason); return nil }
+    }
+
+    private static func summarize(_ reader: UdsDidReader) -> [String] {
+        reader.outcomes.compactMap { pair -> String? in
+            switch pair.outcome {
+            case .value(let bytes):
+                let hex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+                return "\(pair.did.hex) \(pair.did.label)：\(hex)"
+            case .nrc(let code):
+                return "\(pair.did.hex) \(pair.did.label)：NRC \(UdsDidReader.nrcText(code))"
+            case .noData:
+                return "\(pair.did.hex) \(pair.did.label)：无数据"
+            }
+        }
+    }
+
     func report() -> String {
         let link = (["BLE phases:"] + linkEvents + ["Last app status: \(status)"]).joined(separator: "\n") + "\n"
         let adapter = capture.report(services: services, profile: profile) + "\n" + link
-        if let monitor { return monitor.report() + "\n" + adapter }
-        return adapter
+        var text = adapter
+        if let monitor { text = monitor.report() + "\n" + text }
+        if let udsReader, !udsReader.outcomes.isEmpty { text = udsReader.report() + "\n" + text }
+        return text
     }
 
     private func mark(_ event: String) {
@@ -325,6 +401,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         capture.abort(.interrupted)
         mark("close_requested")
         monitor?.abort("connection_closing_prompt_unconfirmed")
+        udsReader?.abort("connection_closing")
         collectingCAN = false
         canFrameCount = monitor?.frames.count ?? 0
         clearTimeout()
@@ -344,6 +421,8 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         capture.abort(.linkLost)
         if !linkEvents.isEmpty { mark("connection_closed") }
         monitor?.abort("connection_lost_prompt_unconfirmed")
+        udsReader?.abort("connection_lost")
+        udsValues = []
         collectingCAN = false
         canFrameCount = monitor?.frames.count ?? 0
         clearTimeout()
@@ -492,6 +571,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     func peripheral(_ peer: CBPeripheral, didWriteValueFor char: CBCharacteristic, error: Error?) {
         guard peer === peripheral, phase == .listening, let channel, char === channel.transmit else { return }
         if monitor?.running == true { stepCAN { $0.wrote(error == nil, at: $1) } }
+        else if udsReader?.running == true { stepUDS { $0.wrote(error == nil, at: $1) } }
         else if capture.waiting {
             stepELM { $0.writeCompleted(success: error == nil, at: $1) }
         }
@@ -502,6 +582,11 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         if monitor?.running == true {
             if error != nil { failCAN("ble_receive_failed"); return }
             if let data = char.value { stepCAN { $0.received(Array(data), at: $1) } }
+            return
+        }
+        if udsReader?.running == true {
+            if error != nil { failUDS("ble_receive_failed"); return }
+            if let data = char.value { stepUDS { $0.received(Array(data), at: $1) } }
             return
         }
         guard capture.waiting else { return }
