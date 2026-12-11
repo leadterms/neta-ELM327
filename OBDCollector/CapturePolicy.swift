@@ -463,12 +463,11 @@ struct UdsDidReader {
             }
     }
 
-    /// Strip an optional 11-bit CAN id header and the ISO-TP length byte; return
-    /// the payload bytes. An even-length line is a plain payload; an odd-length
-    /// line is `<3-hex id><payload...>` for the 11-bit bus this capture targets.
-    static func payloadBytes(of line: String) -> [UInt8]? {
-        let text = line.filter { !$0.isWhitespace }
-        let raw = Array(text.utf8)
+    /// Return the ISO-TP frame bytes (the leading byte is the ISO-TP PCI) for a
+    /// CAN line. On this 11-bit target the line is `<3-hex id><frame...>`; an
+    /// even-length line has no id prefix and is returned as-is.
+    static func canDataBytes(of line: String) -> [UInt8]? {
+        let raw = Array(line.filter { !$0.isWhitespace }.utf8)
         guard !raw.isEmpty, raw.count >= 2,
               raw.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) }) else { return nil }
         func nibble(_ c: UInt8) -> UInt8? {
@@ -486,22 +485,54 @@ struct UdsDidReader {
             return out
         }
         if raw.count % 2 == 0 { return pairs(raw[...]) }
-        guard raw.count >= 5, let full = pairs(raw[3...]) else { return nil }
-        return Array(full.dropFirst())
+        return pairs(raw[3...])
+    }
+
+    /// Reassemble one DID's ISO-TP (ISO 15765-4) payload from its CAN frames:
+    /// Single Frame `0x0n <n bytes>`, First Frame `0x1x len_hi len_lo <6 bytes>`
+    /// plus Consecutive Frames `0x2x..0x6x <7 bytes>` up to the declared length.
+    static func reassembleIsoTp(lines: [String]) -> [UInt8]? {
+        var payload = [UInt8]()
+        var expectedLength: Int? = nil
+        for line in lines {
+            guard let data = canDataBytes(of: line), let pci = data.first else { continue }
+            switch pci {
+            case 0x00...0x07:
+                let count = Int(pci)
+                payload = Array(data.dropFirst().prefix(count))
+                expectedLength = count
+            case 0x10...0x1F:
+                expectedLength = (Int(pci & 0x0F) << 8) | Int(data.count > 1 ? data[1] : 0)
+                payload = Array(data.dropFirst(2))
+            case 0x20...0x6F:
+                payload.append(contentsOf: data.dropFirst())
+            default:
+                continue  // flow-control or a foreign frame: not part of this UDS payload
+            }
+            if let expectedLength, payload.count >= expectedLength {
+                return Array(payload.prefix(expectedLength))
+            }
+        }
+        return payload.isEmpty ? nil : payload
     }
 
     static func classify(lines: [String], did: UdsDid) -> UdsDidOutcome {
+        guard let payload = reassembleIsoTp(lines: lines), !payload.isEmpty else { return .noData }
         let hi = UInt8(did.id >> 8), lo = UInt8(did.id & 0xFF)
-        for line in lines {
-            guard let data = payloadBytes(of: line), !data.isEmpty else { continue }
-            if data.count >= 3, data[0] == 0x62, data[1] == hi, data[2] == lo {
-                return .value(Array(data.dropFirst(3)))
-            }
-            if data.count >= 3, data[0] == 0x7F, data[1] == 0x22 {
-                return .nrc(data[2])
-            }
+        if payload.count >= 3, payload[0] == 0x62, payload[1] == hi, payload[2] == lo {
+            return .value(Array(payload.dropFirst(3)))
+        }
+        if payload.count >= 3, payload[0] == 0x7F, payload[1] == 0x22 {
+            return .nrc(payload[2])
         }
         return .noData
+    }
+
+    /// Printable-ASCII rendering of a value, used to make VIN/serial-style DIDs
+    /// readable in the export (only when every byte is a printable ASCII letter).
+    static func asciiIfPrintable(_ bytes: [UInt8]) -> String? {
+        guard !bytes.isEmpty, bytes.allSatisfy({ (0x20...0x7E).contains($0) }) else { return nil }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     static func nrcText(_ code: UInt8) -> String {
@@ -524,7 +555,11 @@ struct UdsDidReader {
             switch pair.outcome {
             case .value(let bytes):
                 let hex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
-                lines.append(String(format: "%@ %@ -> %02X %s", pair.did.hex, pair.did.label, 0x62, hex))
+                if let ascii = Self.asciiIfPrintable(bytes) {
+                    lines.append(String(format: "%@ %@ -> %s = \"%@\"", pair.did.hex, pair.did.label, hex, ascii))
+                } else {
+                    lines.append(String(format: "%@ %@ -> 62 %@", pair.did.hex, pair.did.label, hex))
+                }
             case .nrc(let code):
                 lines.append(String(format: "%@ %@ -> NRC %@ (0x%02X)", pair.did.hex, pair.did.label, Self.nrcText(code), code))
             case .noData:

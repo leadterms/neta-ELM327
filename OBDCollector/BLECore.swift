@@ -345,6 +345,9 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             switch pair.outcome {
             case .value(let bytes):
                 let hex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+                if let ascii = UdsDidReader.asciiIfPrintable(bytes) {
+                    return "\(pair.did.hex) \(pair.did.label)：\(hex)（\(ascii)）"
+                }
                 return "\(pair.did.hex) \(pair.did.label)：\(hex)"
             case .nrc(let code):
                 return "\(pair.did.hex) \(pair.did.label)：NRC \(UdsDidReader.nrcText(code))"
