@@ -199,6 +199,7 @@ expect(timedReport.contains("Listening window:") && timedReport.contains("auto-r
 expect(CANMonitor(bus: .standard500).requestedDuration == 600, "the default window is still ten minutes")
 
 // UDS DID reader: enables CAN flow control, then reads one DID per prompt.
+// Multi-frame fixtures use synthetic identifier strings, never vehicle data.
 // Each DID reply is one or more raw ISO-TP CAN frames (First + Consecutive),
 // which the reader reassembles before classifying as value / NRC / no data.
 var uds = UdsDidReader(bus: .standard500, dids: UdsDid.evProbe)
@@ -207,19 +208,19 @@ expect(uds.start(at: 1) == wire("ATCFC1\r"), "UDS read enables CAN flow control 
 expect(uds.wrote(true, at: 2) == nil, "wait for the flow-control reply")
 expect(uds.received(wire("ATCFC1\rOK\r>"), at: 3) == wire("22F190\r"), "flow control confirmed then read the first DID")
 expect(uds.wrote(true, at: 4) == nil, "acknowledge the first DID request")
-expect(uds.received(wire("7EA101462F1904C555A\r7EA214147414741374E\r7EA2241303337363231\r>"), at: 5) == wire("221E4B\r"), "reassemble a multi-frame DID and advance")
+expect(uds.received(wire("7EA101462F190544553\r7EA21544652414D4530\r7EA2230303030303031\r>"), at: 5) == wire("221E4B\r"), "reassemble a multi-frame DID and advance")
 expect(uds.wrote(true, at: 6) == nil, "acknowledge the second DID request")
 expect(uds.received(wire("7EA037F2231\r>"), at: 7) == wire("221E88\r"), "record a single-frame negative response and keep reading")
 expect(uds.wrote(true, at: 8) == nil, "acknowledge the third DID request")
 expect(uds.received(wire("NO DATA\r>"), at: 9) == wire("22F18C\r"), "no data is recorded and reading continues")
 expect(uds.wrote(true, at: 10) == nil, "acknowledge the fourth DID request")
-expect(uds.received(wire("7EA100E62F18C323230\r7EA2133303730313835\r7EA2231000000000000\r>"), at: 11) == nil && uds.phase == .done && uds.promptConfirmed, "the last multi-frame DID ends the read")
-expect(uds.outcomes[0].outcome == .value([0x4C, 0x55, 0x5A, 0x41, 0x47, 0x41, 0x47, 0x41, 0x37, 0x4E, 0x41, 0x30, 0x33, 0x37, 0x36, 0x32, 0x31]), "reassemble the 0xF190 value across three CAN frames")
+expect(uds.received(wire("7EA100E62F18C53414D\r7EA21504C4530303030\r7EA2231000000000000\r>"), at: 11) == nil && uds.phase == .done && uds.promptConfirmed, "the last multi-frame DID ends the read")
+expect(uds.outcomes[0].outcome == .value([0x54, 0x45, 0x53, 0x54, 0x46, 0x52, 0x41, 0x4D, 0x45, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31]), "reassemble the 0xF190 value across three CAN frames")
 expect(uds.outcomes[1].outcome == .nrc(0x31), "preserve the 0x31 negative response")
 expect(uds.outcomes[2].outcome == .noData, "mark the DID that returned no data")
-expect(uds.outcomes[3].outcome == .value([0x32, 0x32, 0x30, 0x33, 0x30, 0x37, 0x30, 0x31, 0x38, 0x35, 0x31]), "reassemble the 0xF18C value, capped at the declared length")
+expect(uds.outcomes[3].outcome == .value([0x53, 0x41, 0x4D, 0x50, 0x4C, 0x45, 0x30, 0x30, 0x30, 0x30, 0x31]), "reassemble the 0xF18C value, capped at the declared length")
 let udsReport = uds.report()
 expect(udsReport.contains("NRC incorrectMessageDataNotAllowed (0x31)") && udsReport.contains("no data") && udsReport.contains("ATCFC1"), "export DID results, NRCs and the raw exchange")
-expect(udsReport.contains("= \"LUZAGAGA7NA037621\""), "render a VIN/serial-style value as readable ASCII")
+expect(udsReport.contains("= \"TESTFRAME00000001\""), "render a VIN/serial-style value as readable ASCII")
 
 print("Capture policy: \(checks) checks passed")

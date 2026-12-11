@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 @main
@@ -93,6 +94,10 @@ private struct CollectorView: View {
                     .disabled(core.collectingCAN ? !core.canStopCAN : !core.canStartCAN)
                     Text("已记录 \(core.canFrameCount) 帧 · 最长 \(core.monitorDuration / 60) 分钟（65,536 帧 / 4 MiB 上限）")
                         .font(.footnote).foregroundColor(.secondary)
+                    if core.collectingCAN {
+                        Text("监听时屏幕保持常亮。手动锁屏或切到其他应用会停止采集。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
                 }
                 if !core.services.isEmpty {
                     Section("蓝牙服务与特征") {
@@ -137,6 +142,10 @@ private struct CollectorView: View {
             .alert("无法导出记录", isPresented: $exportFailed) { Button("好", role: .cancel) {} }
         }
         .navigationViewStyle(.stack)
+        .onChange(of: scenePhase == .active && core.collectingCAN) { keepAwake in
+            UIApplication.shared.isIdleTimerDisabled = keepAwake
+        }
+        .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: scenePhase) { phase in
             if phase == .background { core.leaveForeground() }
         }
