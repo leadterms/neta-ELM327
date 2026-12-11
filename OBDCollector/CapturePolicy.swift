@@ -356,10 +356,11 @@ struct UdsDidReader {
     var running: Bool { phase == .setup || phase == .reading }
     var stopRequestedFlag: Bool { stopRequested }
     var values: [UdsDid: [UInt8]] {
-        outcomes.compactMap { pair in
-            if case .value(let bytes) = pair.outcome { return (pair.did, bytes) }
-            return nil
+        var out: [UdsDid: [UInt8]] = [:]
+        for pair in outcomes {
+            if case .value(let bytes) = pair.outcome { out[pair.did] = bytes }
         }
+        return out
     }
 
     init(bus: CANBus, dids: [UdsDid]) {
@@ -443,7 +444,7 @@ struct UdsDidReader {
     private mutating func issue(_ bytes: [UInt8], at ms: Int) -> [UInt8] {
         pendingWrite = true
         hasPrompt = false
-        lastCommand = String(decoding: bytes, as: UTF8).filter { !$0.isWhitespace }
+        lastCommand = String(decoding: bytes, as: UTF8.self).filter { !$0.isWhitespace }
         record(.transmit, bytes, at: ms)
         return bytes
     }
