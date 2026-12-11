@@ -28,6 +28,9 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     @Published private var phase: Phase = .idle
     @Published private(set) var collectingCAN = false
     @Published private(set) var canFrameCount = 0
+    /// Selectable passive-capture window, in seconds (1/5/10/30 minutes).
+    static let monitorDurationOptions = [60, 300, 600, 1800]
+    @Published var monitorDuration = 600
 
     private var manager: CBCentralManager?
     private var peripheral: CBPeripheral?
@@ -104,6 +107,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         monitor = nil
         udsReader = nil
         udsValues = []
+        monitorDuration = 600
         collectingCAN = false
         canFrameCount = 0
         lastCountUpdate = 0
@@ -209,7 +213,7 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
 
     func startCAN() {
         guard canStartCAN, let bus = capture.bus else { return }
-        monitor = CANMonitor(bus: bus)
+        monitor = CANMonitor(bus: bus, listeningDuration: monitorDuration)
         canFrameCount = 0
         lastCountUpdate = elapsed
         disconnectAfterMonitor = false
@@ -273,9 +277,10 @@ final class BLECore: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             status = "正在确认静默监听设置…"
             armTimeout(4) { $0.failCAN("setup_timeout") }
         case .listening:
-            status = "正在监听 CAN · 最多 10 分钟"
+            let minutes = Int((Double(state.requestedDuration) / 60.0).rounded())
+            status = "正在监听 CAN · 最长 \(minutes) 分钟 · 已收 \(state.frames.count) 帧"
             if !durationArmed {
-                armTimeout(Double(CANMonitor.listeningDurationSeconds)) { $0.stopCAN(.duration) }
+                armTimeout(Double(state.requestedDuration)) { $0.stopCAN(.duration) }
                 durationArmed = true
             }
         case .stopping:

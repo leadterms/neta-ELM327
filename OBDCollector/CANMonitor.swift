@@ -102,10 +102,20 @@ struct CANMonitor {
     var stopRequested: Bool { stopReason != nil }
     var bufferFull: Bool { statuses["BUFFER FULL"] != nil }
 
-    init(bus: CANBus, maxFrames: Int = Self.maxFrameLimit) {
+    init(bus: CANBus, maxFrames: Int = Self.maxFrameLimit, listeningDuration: Int = Self.listeningDurationSeconds) {
         self.bus = bus
         self.maxFrames = max(1, min(maxFrames, Self.maxFrameLimit))
         self.setup = bus.settings
+        self.requestedDuration = max(1, listeningDuration)
+    }
+
+    private(set) var requestedDuration: Int
+    private var startListeningMs: Int?
+    private(set) var lastMs: Int = 0
+    /// Actual time spent listening, in milliseconds (0 until listening began).
+    var listenedMilliseconds: Int {
+        guard let startListeningMs else { return 0 }
+        return max(0, lastMs - startListeningMs)
     }
 
     mutating func start(at ms: Int) -> [UInt8]? {
@@ -117,6 +127,7 @@ struct CANMonitor {
 
     mutating func received(_ bytes: [UInt8], at ms: Int) -> [UInt8]? {
         guard running, !bytes.isEmpty, !hasPrompt else { return nil }
+        lastMs = ms
         let end = bytes.firstIndex(of: 0x3E)
         hasPrompt = end != nil
         let available = raw.count < Self.maxRawChunks ? Self.maxRawBytes - rawRX : 0
@@ -150,14 +161,16 @@ struct CANMonitor {
 
     mutating func wrote(_ ok: Bool, at ms: Int) -> [UInt8]? {
         guard running, pendingWrite else { return nil }
+        lastMs = ms
         pendingWrite = false
         guard ok else { abort("ble_write_failed"); return nil }
         return progress(at: ms)
     }
 
     mutating func stop(_ why: CANStop, at ms: Int) -> [UInt8]? {
-        if phase == .setup { abort("setup_cancelled_\(why.rawValue)"); return nil }
+        if phase == .setup { lastMs = ms; abort("setup_cancelled_\(why.rawValue)"); return nil }
         guard phase == .listening else { return nil }
+        lastMs = ms
         stopReason = stopReason ?? why
         return progress(at: ms)
     }
@@ -183,6 +196,7 @@ struct CANMonitor {
             response.removeAll(keepingCapacity: true)
             if step < setup.count { return issue(Array((setup[step] + "\r").utf8), at: ms) }
             phase = .listening
+            startListeningMs = ms
             endReason = "listening"
             return issue(Array("ATMA\r".utf8), at: ms)
         }
@@ -241,6 +255,8 @@ struct CANMonitor {
     func report() -> String {
         var lines = ["CAN-CAPTURE 1", "ELM protocol: \(bus.rawValue) (\(bus.label))",
                      "rx_ms: Bluetooth arrival time relative to connection; NOT a CAN timestamp",
+                     "Requested duration: \(requestedDuration)s",
+                     "Listening window: \(startListeningMs.map(String.init) ?? "-") to \(lastMs) ms; listened \(listenedMilliseconds / 1000)s",
                      "End: \(endReason); ELM prompt confirmed: \(promptConfirmed ? "yes" : "no")",
                      "Buffer full events: \(statuses["BUFFER FULL", default: 0]); auto-resumes: \(resumes)",
                      "Frames indexed: \(frames.count); unparsed lines: \(unparsedLines); omitted rows: \(omittedRows); omitted RX bytes: \(droppedRX)"]

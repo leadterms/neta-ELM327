@@ -81,11 +81,17 @@ private struct CollectorView: View {
                     }
                 }
                 Section("3 · 静默监听") {
+                    Picker("采集时长", selection: $core.monitorDuration) {
+                        ForEach(BLECore.monitorDurationOptions, id: \.self) { seconds in
+                            Text("\(seconds / 60) 分钟").tag(seconds)
+                        }
+                    }
+                    .disabled(core.collectingCAN)
                     Button(core.collectingCAN ? "停止监听" : "开始监听") {
                         if core.collectingCAN { core.stopCAN() } else { core.startCAN() }
                     }
                     .disabled(core.collectingCAN ? !core.canStopCAN : !core.canStartCAN)
-                    Text("已记录 \(core.canFrameCount) 帧 · 最多 10 分钟")
+                    Text("已记录 \(core.canFrameCount) 帧 · 最长 \(core.monitorDuration / 60) 分钟（65,536 帧 / 4 MiB 上限）")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 if !core.services.isEmpty {

@@ -187,6 +187,17 @@ expect(long.received(wire(String(repeating: "123 8 00 11 22 33 44 55 66 77\r", c
        "continue recording while the session is within its limits")
 expect(long.stop(.duration, at: 1200) == wire(" ") && long.stopRequested, "the ten-minute stop request is accepted while listening")
 
+// A custom capture window is honored and written to the export.
+var timed = CANMonitor(bus: .standard500, listeningDuration: 120)
+expect(timed.requestedDuration == 120, "the monitor records the requested capture window")
+startCAN(&timed)
+_ = timed.wrote(true, at: 300)
+_ = timed.received(wire("123 1 01\r"), at: 305)
+let timedReport = timed.report()
+expect(timedReport.contains("Requested duration: 120s"), "export records the requested duration")
+expect(timedReport.contains("Listening window:") && timedReport.contains("auto-resumes:"), "export records the listening window and resume count")
+expect(CANMonitor(bus: .standard500).requestedDuration == 600, "the default window is still ten minutes")
+
 // UDS DID reader: enables CAN flow control, then reads one DID per prompt.
 // Each DID reply is one or more raw ISO-TP CAN frames (First + Consecutive),
 // which the reader reassembles before classifying as value / NRC / no data.
